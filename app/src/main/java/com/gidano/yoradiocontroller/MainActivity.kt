@@ -1,0 +1,1165 @@
+package com.gidano.yoradiocontroller
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.net.Uri
+import android.os.Bundle
+import android.view.ViewGroup
+import android.webkit.WebChromeClient
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.view.WindowCompat
+import androidx.preference.PreferenceManager
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLDecoder
+import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
+import java.util.Locale
+
+data class RecentEntry(
+    val ip: String,
+    val name: String? = null,
+    val pinned: Boolean = false
+)
+
+enum class ReachStatus {
+    Unknown, Checking, Online, Offline
+}
+
+enum class ImportMode {
+    Replace, Merge
+}
+
+private const val BLACK_INT = -16777216
+private const val PREF_DARK_THEME = "pref_dark_theme"
+private const val PREF_RECENT_ENTRIES = "recent_entries"
+private const val REACH_CONNECT_TIMEOUT_MS = 1200
+private const val REACH_READ_TIMEOUT_MS = 1200
+private const val RECENT_MAX = 10
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        setContent {
+            val context = LocalContext.current
+            var darkTheme by remember { mutableStateOf(loadDarkThemePref(context)) }
+            YoRadioAppTheme(darkTheme = darkTheme) {
+                SystemBarsBlack()
+                Surface(
+                    modifier = Modifier.fillMaxSize(),
+                    color = MaterialTheme.colorScheme.background
+                ) {
+                    YoRadioScreen(
+                        darkTheme = darkTheme,
+                        onDarkThemeChange = {
+                            darkTheme = it
+                            saveDarkThemePref(context, it)
+                        }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun YoRadioAppTheme(
+    darkTheme: Boolean = isSystemInDarkTheme(),
+    content: @Composable () -> Unit
+) {
+    val colorScheme = if (darkTheme) {
+        darkColorScheme(
+            background = Color(0xFF000000),
+            surface = Color(0xFF121212),
+            surfaceVariant = Color(0xFF1E1E1E)
+        )
+    } else {
+        lightColorScheme()
+    }
+    MaterialTheme(
+        colorScheme = colorScheme,
+        content = content
+    )
+}
+
+@Composable
+private fun SystemBarsBlack() {
+    val view = LocalView.current
+    SideEffect {
+        val window = (view.context as? ComponentActivity)?.window ?: return@SideEffect
+        window.decorView.setBackgroundColor(BLACK_INT)
+        val insetsController = WindowCompat.getInsetsController(window, window.decorView)
+        insetsController.isAppearanceLightStatusBars = false
+        insetsController.isAppearanceLightNavigationBars = false
+    }
+}
+
+@Composable
+fun YoRadioScreen(
+    darkTheme: Boolean,
+    onDarkThemeChange: (Boolean) -> Unit
+) {
+    val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    val recentList = remember {
+        mutableStateListOf<RecentEntry>().apply {
+            addAll(loadRecentEntries(context))
+        }
+    }
+
+    var ipAddress by remember { mutableStateOf("") }
+    var ipError by remember { mutableStateOf<String?>(null) }
+
+    var activeWebUrl by rememberSaveable { mutableStateOf<String?>(null) }
+
+
+    var showRename by remember { mutableStateOf(false) }
+    var renameTargetIp by remember { mutableStateOf("") }
+    var renameValue by remember { mutableStateOf("") }
+    var renamePinned by remember { mutableStateOf(false) }
+
+    var showAutoName by remember { mutableStateOf(false) }
+    var autoNameTargetIp by remember { mutableStateOf("") }
+    var autoNameValue by remember { mutableStateOf("") }
+
+    var pendingDelete by remember { mutableStateOf<RecentEntry?>(null) }
+    var pendingUndoEntry by remember { mutableStateOf<RecentEntry?>(null) }
+    var pendingUndoIndex by remember { mutableIntStateOf(-1) }
+
+    val reachMap = remember { mutableStateMapOf<String, ReachStatus>() }
+
+    var showImportDialog by remember { mutableStateOf(false) }
+    var pendingImportUri by remember { mutableStateOf<Uri?>(null) }
+    var showAbout by remember { mutableStateOf(false) }
+
+    fun labelOf(entry: RecentEntry): String {
+        return entry.name?.takeIf { it.isNotBlank() } ?: entry.ip
+    }
+
+    fun commitPendingUndoIfAny() {
+        val pending = pendingUndoEntry ?: return
+        deleteRecentEntry(context, pending.ip)
+        pendingUndoEntry = null
+        pendingUndoIndex = -1
+    }
+
+    fun refreshReachabilityFor(ip: String) {
+        coroutineScope.launch {
+            reachMap[ip] = ReachStatus.Checking
+            val reachable = isReachableHttp(ip)
+            reachMap[ip] = if (reachable) ReachStatus.Online else ReachStatus.Offline
+        }
+    }
+
+    fun refreshAllReachability(ips: List<String>) {
+        val set = ips.toSet()
+        reachMap.keys.filter { it !in set }.forEach { reachMap.remove(it) }
+        ips.forEach { ip ->
+            if (reachMap[ip] == null) {
+                reachMap[ip] = ReachStatus.Unknown
+            }
+            refreshReachabilityFor(ip)
+        }
+    }
+
+    fun startDeleteWithUndo(entry: RecentEntry) {
+        commitPendingUndoIfAny()
+        val index = recentList.indexOfFirst { it.ip == entry.ip }
+        if (index == -1) return
+
+        recentList.removeAt(index)
+        reachMap.remove(entry.ip)
+
+        if (ipAddress.trim() == entry.ip) {
+            ipAddress = recentList.firstOrNull()?.ip ?: ""
+            ipError = null
+        }
+
+        pendingUndoEntry = entry
+        pendingUndoIndex = index
+
+        coroutineScope.launch {
+            val result = snackbarHostState.showSnackbar(
+                message = "Removed \"${labelOf(entry)}\"",
+                actionLabel = "Undo",
+                duration = SnackbarDuration.Short
+            )
+            if (result == SnackbarResult.ActionPerformed) {
+                val restored = pendingUndoEntry
+                val idx = pendingUndoIndex
+                if (restored != null && idx >= 0) {
+                    val safeIdx = idx.coerceIn(0, recentList.size)
+                    recentList.add(safeIdx, restored)
+                    reachMap[restored.ip] = ReachStatus.Unknown
+                    refreshReachabilityFor(restored.ip)
+                }
+                pendingUndoEntry = null
+                pendingUndoIndex = -1
+            } else {
+                commitPendingUndoIfAny()
+            }
+        }
+    }
+
+    val createDocLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) {
+            coroutineScope.launch {
+                val ok = exportToUri(context, uri, recentList.toList())
+                snackbarHostState.showSnackbar(
+                    if (ok) "Backup exported" else "Export failed"
+                )
+            }
+        }
+    }
+
+    val openDocLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            pendingImportUri = uri
+            showImportDialog = true
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        if (ipAddress.isBlank() && recentList.isNotEmpty()) {
+            ipAddress = recentList.first().ip
+        }
+    }
+
+    val listSignature = recentList.joinToString("|") { it.ip }
+    LaunchedEffect(listSignature) {
+        refreshAllReachability(recentList.map { it.ip })
+    }
+
+    if (activeWebUrl != null) {
+        YoRadioWebScreen(
+            url = activeWebUrl!!,
+            onClose = { activeWebUrl = null }
+        )
+        return
+    }
+
+    Scaffold(
+        snackbarHost = { SnackbarHost(snackbarHostState) }
+    ) { padding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .padding(24.dp)
+        ) {
+            Column(
+                modifier = Modifier.fillMaxSize(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Top
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = if (darkTheme) "Dark theme" else "Light theme",
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                    Switch(
+                        checked = darkTheme,
+                        onCheckedChange = onDarkThemeChange
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(16.dp))
+
+                Text(
+                    text = "YoRadio Controller",
+                    style = MaterialTheme.typography.headlineMedium
+                )
+
+                Spacer(modifier = Modifier.height(18.dp))
+
+                OutlinedTextField(
+                    value = ipAddress,
+                    onValueChange = { newValue ->
+                        ipAddress = newValue
+                        ipError = if (!newValue.isBlank() && parseIpAndPort(newValue) == null) {
+                            "Invalid IP (e.g. 192.168.1.10 or 192.168.1.10:8080)"
+                        } else {
+                            null
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("IP address") },
+                    supportingText = {
+                        if (ipError != null) {
+                            Text(ipError!!)
+                        } else {
+                            Text("Example: 192.168.1.10 or 192.168.1.10:8080")
+                        }
+                    },
+                    isError = ipError != null,
+                    singleLine = true
+                )
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                Button(
+                    onClick = {
+                        val parsed = parseIpAndPort(ipAddress)
+                        if (parsed != null) {
+                            val (host, port) = parsed
+                            ipError = null
+                            val formattedIp = if (port != null) "$host:$port" else host
+                            val isNew = recentList.none { it.ip == formattedIp }
+
+                            commitPendingUndoIfAny()
+                            saveRecentEntry(context, formattedIp)
+                            recentList.clear()
+                            recentList.addAll(loadRecentEntries(context))
+                            reachMap[formattedIp] = ReachStatus.Checking
+                            refreshReachabilityFor(formattedIp)
+
+                            if (isNew) {
+                                autoNameTargetIp = formattedIp
+                                autoNameValue = suggestAutoName(recentList)
+                                showAutoName = true
+                            }
+
+                            activeWebUrl = "http://$formattedIp/"
+                        } else {
+                            ipError = "Invalid IP (e.g. 192.168.1.10 or 192.168.1.10:8080)"
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Connect")
+                }
+
+                if (recentList.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(14.dp))
+                    Text(
+                        text = "Recent",
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    RecentGrid(
+                        items = recentList,
+                        reachMap = reachMap,
+                        onPick = { entry ->
+                            ipAddress = entry.ip
+                            refreshReachabilityFor(entry.ip)
+                        },
+                        onRename = { entry ->
+                            renameTargetIp = entry.ip
+                            renameValue = entry.name ?: ""
+                            renamePinned = entry.pinned
+                            showRename = true
+                        },
+                        onRequestDelete = { entry ->
+                            pendingDelete = entry
+                        }
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(56.dp))
+            }
+
+            Row(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .fillMaxWidth(),
+                horizontalArrangement = Arrangement.Start
+            ) {
+                TextButton(onClick = { showAbout = true }) {
+                    Text("About")
+                }
+            }
+        }
+    }
+
+    if (showAbout) {
+        AboutDialog(
+            onDismiss = { showAbout = false },
+            onExport = { createDocLauncher.launch("yoradio_backup.json") },
+            onImport = { openDocLauncher.launch(arrayOf("application/json", "text/*")) }
+        )
+    }
+
+    if (showImportDialog) {
+        val uri = pendingImportUri
+        AlertDialog(
+            onDismissRequest = {
+                showImportDialog = false
+                pendingImportUri = null
+            },
+            title = { Text("Import backup") },
+            text = { Text("How should the imported list be applied?") },
+            confirmButton = {
+                TextButton(onClick = {
+                    showImportDialog = false
+                    pendingImportUri = null
+                    if (uri != null) {
+                        coroutineScope.launch {
+                            val imported = importFromUri(context, uri)
+                            if (imported != null) {
+                                commitPendingUndoIfAny()
+                                applyImport(context, recentList, reachMap, imported, ImportMode.Merge)
+                                refreshAllReachability(recentList.map { it.ip })
+                                snackbarHostState.showSnackbar("Merged ${imported.size} items")
+                            } else {
+                                snackbarHostState.showSnackbar("Invalid backup file")
+                            }
+                        }
+                    }
+                }) {
+                    Text("Merge")
+                }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(onClick = {
+                        showImportDialog = false
+                        pendingImportUri = null
+                        if (uri != null) {
+                            coroutineScope.launch {
+                                val imported = importFromUri(context, uri)
+                                if (imported != null) {
+                                    commitPendingUndoIfAny()
+                                    applyImport(context, recentList, reachMap, imported, ImportMode.Replace)
+                                    refreshAllReachability(recentList.map { it.ip })
+                                    snackbarHostState.showSnackbar("Replaced with ${imported.size} items")
+                                } else {
+                                    snackbarHostState.showSnackbar("Invalid backup file")
+                                }
+                            }
+                        }
+                    }) {
+                        Text("Replace")
+                    }
+                    TextButton(onClick = {
+                        showImportDialog = false
+                        pendingImportUri = null
+                    }) {
+                        Text("Cancel")
+                    }
+                }
+            }
+        )
+    }
+
+    if (showAutoName) {
+        AlertDialog(
+            onDismissRequest = { showAutoName = false },
+            title = { Text("Name this device?") },
+            text = {
+                Column {
+                    OutlinedTextField(
+                        value = autoNameValue,
+                        onValueChange = { autoNameValue = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text("Name") },
+                        singleLine = true
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = "IP: $autoNameTargetIp",
+                        color = Color.Gray,
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    commitPendingUndoIfAny()
+                    val cleanName = autoNameValue.trim().takeIf { it.isNotEmpty() }
+                    updateRecentEntry(context, autoNameTargetIp, cleanName, false)
+                    recentList.clear()
+                    recentList.addAll(loadRecentEntries(context))
+                    showAutoName = false
+                }) {
+                    Text("Save")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showAutoName = false }) {
+                    Text("Skip")
+                }
+            }
+        )
+    }
+
+    if (showRename) {
+        AlertDialog(
+            onDismissRequest = { showRename = false },
+            title = { Text("Rename") },
+            text = {
+                Column {
+                    OutlinedTextField(
+                        value = renameValue,
+                        onValueChange = { renameValue = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text("Name (e.g. Kitchen, Bedroom)") },
+                        singleLine = true
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "Pinned",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        Switch(
+                            checked = renamePinned,
+                            onCheckedChange = { renamePinned = it }
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = "IP: $renameTargetIp",
+                        color = Color.Gray,
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    commitPendingUndoIfAny()
+                    val cleanName = renameValue.trim().takeIf { it.isNotEmpty() }
+                    updateRecentEntry(context, renameTargetIp, cleanName, renamePinned)
+                    recentList.clear()
+                    recentList.addAll(loadRecentEntries(context))
+                    showRename = false
+                    refreshReachabilityFor(renameTargetIp)
+                }) {
+                    Text("Save")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRename = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    val entryToDelete = pendingDelete
+    if (entryToDelete != null) {
+        AlertDialog(
+            onDismissRequest = { pendingDelete = null },
+            title = { Text("Delete?") },
+            text = {
+                Text(
+                    text = "Remove \"${labelOf(entryToDelete)}\" from the list?",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingDelete = null
+                    startDeleteWithUndo(entryToDelete)
+                }) {
+                    Text("Delete")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDelete = null }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+private fun YoRadioWebScreen(
+    url: String,
+    onClose: () -> Unit
+) {
+    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+
+    BackHandler {
+        val wv = webViewRef
+        if (wv != null && wv.canGoBack()) {
+            wv.goBack()
+        } else {
+            onClose()
+        }
+    }
+
+    Surface(
+        modifier = Modifier
+            .fillMaxSize()
+            .statusBarsPadding()
+            .navigationBarsPadding(),
+        color = Color.Black
+    ) {
+        AndroidView(
+            modifier = Modifier.fillMaxSize(),
+            factory = { ctx ->
+                object : WebView(ctx) {
+                    private fun isLandscape(): Boolean {
+                        return resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
+                    }
+
+                    override fun onScrollChanged(l: Int, t: Int, oldl: Int, oldt: Int) {
+                        super.onScrollChanged(l, t, oldl, oldt)
+                        if (isLandscape()) {
+                            if (l != 0) scrollTo(0, t)
+                        } else {
+                            if (t != 0) scrollTo(l, 0)
+                        }
+                    }
+
+                    override fun overScrollBy(
+                        deltaX: Int,
+                        deltaY: Int,
+                        scrollX: Int,
+                        scrollY: Int,
+                        scrollRangeX: Int,
+                        scrollRangeY: Int,
+                        maxOverScrollX: Int,
+                        maxOverScrollY: Int,
+                        isTouchEvent: Boolean
+                    ): Boolean {
+                        return if (isLandscape()) {
+                            super.overScrollBy(
+                                0, deltaY, 0, scrollY,
+                                0, scrollRangeY,
+                                0, 0, isTouchEvent
+                            )
+                        } else {
+                            super.overScrollBy(
+                                deltaX, 0, scrollX, 0,
+                                scrollRangeX, 0,
+                                0, 0, isTouchEvent
+                            )
+                        }
+                    }
+
+
+
+
+
+
+            }.apply {
+                layoutParams = ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+                overScrollMode = android.view.View.OVER_SCROLL_NEVER
+                isVerticalScrollBarEnabled = false
+                setBackgroundColor(BLACK_INT)
+                settings.apply {
+                    javaScriptEnabled = true
+                    domStorageEnabled = true
+                    useWideViewPort = true
+                    loadWithOverviewMode = true
+                    builtInZoomControls = true
+                    displayZoomControls = false
+                    setSupportZoom(true)
+                    cacheMode = WebSettings.LOAD_DEFAULT
+                    layoutAlgorithm = WebSettings.LayoutAlgorithm.NORMAL
+                }
+                webChromeClient = WebChromeClient()
+                webViewClient = object : WebViewClient() {
+                    override fun onPageFinished(view: WebView?, finishedUrl: String?) {
+                        super.onPageFinished(view, finishedUrl)
+                        view?.evaluateJavascript(
+                            """
+    (function() {
+        var metas = document.querySelectorAll('meta[name="viewport"]');
+        for (var i = 0; i < metas.length; i++) {
+            metas[i].remove();
+        }
+        var meta = document.createElement('meta');
+        meta.name = 'viewport';
+        meta.content = 'width=device-width, initial-scale=0.65, maximum-scale=5.0, user-scalable=yes';
+        document.head.appendChild(meta);
+
+        var style = document.createElement('style');
+        style.innerHTML = `
+            @media (orientation: landscape) {
+                html, body {
+                    max-width: 100vw !important;
+                    overflow-x: hidden !important;
+                    height: auto !important;
+                    overflow-y: auto !important;
+                }
+                header, nav, .header, .top, #header, #top, div[style*="fixed"], div[style*="sticky"] {
+                    position: static !important;
+                }
+                .playlist, #playlist, .pleditor, table {
+                    max-width: 98vw !important;
+                    height: 96vh !important;
+                    max-height: 96vh !important;
+                    overflow-y: auto !important;
+                    overflow-x: hidden !important;
+                    display: block !important;
+                }
+            }
+        `;
+        document.head.appendChild(style);
+
+        function fixLeftOverflow() {
+            var isLand = window.innerWidth > window.innerHeight;
+            document.documentElement.style.overflowX = isLand ? 'hidden' : 'auto';
+            document.body.style.overflowX = isLand ? 'hidden' : 'auto';
+            document.body.style.marginLeft = '0px';
+            document.body.style.paddingLeft = '6px';
+            var all = document.querySelectorAll('div, fieldset, form, table');
+            for (var j = 0; j < all.length; j++) {
+                var el = all[j];
+                var rect = el.getBoundingClientRect();
+                if (rect.width > 200 && rect.left < 0) {
+                    var curMargin = parseFloat(window.getComputedStyle(el).marginLeft) || 0;
+                    el.style.setProperty('margin-left', (curMargin - rect.left + 8) + 'px', 'important');
+                }
+            }
+        }
+
+
+        fixLeftOverflow();
+        setTimeout(fixLeftOverflow, 400);
+        setTimeout(fixLeftOverflow, 1200);
+        document.addEventListener('click', function() {
+            setTimeout(fixLeftOverflow, 150);
+            setTimeout(fixLeftOverflow, 500);
+        }, true);
+    })();
+    """.trimIndent(),
+                            null
+                        )
+
+
+
+
+
+                    }
+                }
+                loadUrl(url)
+                webViewRef = this
+            }
+    },
+    update = { wv ->
+        webViewRef = wv
+    }
+    )
+}
+}
+
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun RecentGrid(
+    items: List<RecentEntry>,
+    reachMap: Map<String, ReachStatus>,
+    onPick: (RecentEntry) -> Unit,
+    onRename: (RecentEntry) -> Unit,
+    onRequestDelete: (RecentEntry) -> Unit
+) {
+    LazyVerticalGrid(
+        columns = GridCells.Fixed(2),
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        items(items, key = { it.ip }) { entry ->
+            val dismissState = rememberSwipeToDismissBoxState(
+                confirmValueChange = { value ->
+                    if (value != SwipeToDismissBoxValue.Settled) {
+                        onRequestDelete(entry)
+                    }
+                    false
+                }
+            )
+            SwipeToDismissBox(
+                state = dismissState,
+                backgroundContent = {
+                    Surface(
+                        modifier = Modifier.fillMaxSize(),
+                        color = MaterialTheme.colorScheme.errorContainer
+                    ) {}
+                }
+            ) {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .combinedClickable(
+                            onClick = { onPick(entry) },
+                            onLongClick = { onRename(entry) }
+                        ),
+                    shape = MaterialTheme.shapes.medium,
+                    color = MaterialTheme.colorScheme.surfaceVariant
+                ) {
+                    Box(modifier = Modifier.fillMaxWidth()) {
+                        Column(modifier = Modifier.padding(12.dp)) {
+                            val title = entry.name?.takeIf { it.isNotBlank() } ?: entry.ip
+                            Text(
+                                text = title,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.bodyMedium
+                            )
+                            if (!entry.name.isNullOrBlank()) {
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = entry.ip,
+                                    color = Color.Gray,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                            }
+                        }
+                        Row(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            val status = reachMap[entry.ip] ?: ReachStatus.Unknown
+                            val dotColor = when (status) {
+                                ReachStatus.Online -> Color(0xFF2E7D32)
+                                ReachStatus.Offline -> Color(0xFF9E9E9E)
+                                ReachStatus.Checking, ReachStatus.Unknown -> Color(0xFFBDBDBD)
+                            }
+                            Text(text = "●", color = dotColor)
+                            if (entry.pinned) {
+                                Text(text = "★", color = Color(0xFFFFC107))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AboutDialog(
+    onDismiss: () -> Unit,
+    onExport: () -> Unit,
+    onImport: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = "About YoRadio Controller",
+                style = MaterialTheme.typography.titleLarge
+            )
+        },
+        text = {
+            Column {
+                Text(
+                    text = "YoRadio Controller (Modified WebView Edition)\n\n" +
+                            "Stores the last 10 addresses\n" +
+                            "Swipe to delete (with confirmation + undo), long-press to rename\n" +
+                            "Pinned items stay on top\n" +
+                            "Auto-name on first save\n" +
+                            "Reachability indicator (●)\n" +
+                            "Built-in adaptive WebView for mobile screens\n\n" +
+                            "Backup:\n" +
+                            "• Data Export/Import JSON\n\n" +
+                            "Version: 1.1-mod\n" +
+                            "Built: 2026\n\n" +
+                            "Original Developer: gidano",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Button(onClick = onExport) {
+                        Text("Export")
+                    }
+                    Button(onClick = onImport) {
+                        Text("Import")
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Close")
+            }
+        }
+    )
+}
+
+private suspend fun exportToUri(context: Context, uri: Uri, items: List<RecentEntry>): Boolean =
+    withContext(Dispatchers.IO) {
+        try {
+            val root = JSONObject().apply {
+                put("version", 1)
+                val arr = JSONArray()
+                items.forEach { entry ->
+                    arr.put(JSONObject().apply {
+                        put("ip", entry.ip)
+                        put("name", entry.name ?: JSONObject.NULL)
+                        put("pinned", entry.pinned)
+                    })
+                }
+                put("items", arr)
+            }
+            val text = root.toString(2)
+            context.contentResolver.openOutputStream(uri)?.use { out ->
+                out.write(text.toByteArray(StandardCharsets.UTF_8))
+                out.flush()
+                true
+            } ?: false
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+private suspend fun importFromUri(context: Context, uri: Uri): List<RecentEntry>? =
+    withContext(Dispatchers.IO) {
+        try {
+            val raw = context.contentResolver.openInputStream(uri)?.use { input ->
+                String(input.readBytes(), StandardCharsets.UTF_8)
+            } ?: return@withContext null
+
+            val arr = JSONObject(raw).getJSONArray("items")
+            val result = mutableListOf<RecentEntry>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.getJSONObject(i)
+                val ip = obj.getString("ip")
+                val name = if (obj.isNull("name")) null else obj.getString("name")
+                val pinned = obj.optBoolean("pinned", false)
+                if (parseStoredIp(ip) != null) {
+                    result.add(RecentEntry(ip, name, pinned))
+                }
+            }
+            result.take(RECENT_MAX)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+private fun applyImport(
+    context: Context,
+    recentState: MutableList<RecentEntry>,
+    reachMap: MutableMap<String, ReachStatus>,
+    imported: List<RecentEntry>,
+    mode: ImportMode
+) {
+    val finalList = when (mode) {
+        ImportMode.Replace -> imported
+        ImportMode.Merge -> {
+            val map = LinkedHashMap<String, RecentEntry>()
+            recentState.forEach { map[it.ip] = it }
+            imported.forEach { map[it.ip] = it }
+            map.values.toList().take(RECENT_MAX)
+        }
+    }
+    saveAllRecentEntries(context, finalList)
+    recentState.clear()
+    recentState.addAll(loadRecentEntries(context))
+    reachMap.clear()
+    recentState.forEach { reachMap[it.ip] = ReachStatus.Unknown }
+}
+
+private fun suggestAutoName(existing: List<RecentEntry>): String {
+    val defaults = listOf(
+        "Living room", "Bedroom", "Kitchen", "Office", "Garage",
+        "Hall", "Kids room", "Bathroom", "Dad's", "Mom's"
+    )
+    val used = existing.mapNotNull { it.name?.trim()?.lowercase(Locale.ROOT) }.toSet()
+    val candidate = defaults.firstOrNull { it.lowercase(Locale.ROOT) !in used }
+    if (candidate != null) return candidate
+    val namedCount = existing.count { !it.name.isNullOrBlank() }
+    return "Device ${namedCount + 1}"
+}
+
+private suspend fun isReachableHttp(storedIp: String): Boolean =
+    withContext(Dispatchers.IO) {
+        try {
+            val (host, port) = parseStoredIp(storedIp) ?: return@withContext false
+            val targetUrl = if (port != null) "http://$host:$port/" else "http://$host/"
+            val conn = (URL(targetUrl).openConnection() as HttpURLConnection).apply {
+                connectTimeout = REACH_CONNECT_TIMEOUT_MS
+                readTimeout = REACH_READ_TIMEOUT_MS
+                instanceFollowRedirects = true
+                requestMethod = "GET"
+            }
+            conn.connect()
+            val code = conn.responseCode
+            conn.disconnect()
+            code in 200..399
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+private fun parseStoredIp(value: String): Pair<String, Int?>? {
+    val trimmed = value.trim().removeSuffix("/")
+    if (trimmed.isBlank()) return null
+    val colonIdx = trimmed.lastIndexOf(':')
+    val colonCount = trimmed.count { it == ':' }
+    if (colonIdx > 0 && colonIdx < trimmed.length - 1 && colonCount == 1) {
+        val host = trimmed.substring(0, colonIdx)
+        val port = trimmed.substring(colonIdx + 1).toIntOrNull()
+        if (port == null || port !in 1..65535 || !isValidIpv4(host)) return null
+        return host to port
+    }
+    return if (isValidIpv4(trimmed)) trimmed to null else null
+}
+
+private fun saveDarkThemePref(context: Context, enabled: Boolean) {
+    PreferenceManager.getDefaultSharedPreferences(context)
+        .edit()
+        .putBoolean(PREF_DARK_THEME, enabled)
+        .apply()
+}
+
+private fun loadDarkThemePref(context: Context): Boolean {
+    return PreferenceManager.getDefaultSharedPreferences(context)
+        .getBoolean(PREF_DARK_THEME, true)
+}
+
+private fun encodeName(name: String?): String {
+    return URLEncoder.encode(name ?: "", "UTF-8")
+}
+
+private fun decodeName(encoded: String): String? {
+    return URLDecoder.decode(encoded, "UTF-8").trim().takeIf { it.isNotEmpty() }
+}
+
+private fun serialize(entry: RecentEntry): String {
+    return "${entry.ip}~${encodeName(entry.name)}~${if (entry.pinned) "1" else "0"}"
+}
+
+private fun deserialize(token: String): RecentEntry? {
+    val parts = token.split("~")
+    if (parts.isEmpty()) return null
+    val ip = parts[0].trim()
+    if (ip.isBlank()) return null
+    val name = if (parts.size >= 2) decodeName(parts[1]) else null
+    val pinned = if (parts.size >= 3) parts[2].trim() == "1" else false
+    return RecentEntry(ip, name, pinned)
+}
+
+private fun loadRecentEntries(context: Context): List<RecentEntry> {
+    val raw = PreferenceManager.getDefaultSharedPreferences(context)
+        .getString(PREF_RECENT_ENTRIES, null) ?: return emptyList()
+    if (raw.isBlank()) return emptyList()
+    return raw.split("|")
+        .mapNotNull { deserialize(it) }
+        .sortedByDescending { it.pinned }
+        .take(RECENT_MAX)
+}
+
+private fun saveAllRecentEntries(context: Context, list: List<RecentEntry>) {
+    val serialized = list.take(RECENT_MAX).joinToString("|") { serialize(it) }
+    PreferenceManager.getDefaultSharedPreferences(context)
+        .edit()
+        .putString(PREF_RECENT_ENTRIES, serialized)
+        .apply()
+}
+
+private fun saveRecentEntry(context: Context, ip: String) {
+    val list = loadRecentEntries(context).toMutableList()
+    val existing = list.find { it.ip == ip }
+    val name = existing?.name
+    val pinned = existing?.pinned ?: false
+    list.removeAll { it.ip == ip }
+    if (pinned) {
+        list.add(0, RecentEntry(ip, name, true))
+    } else {
+        val pinnedCount = list.count { it.pinned }
+        list.add(pinnedCount, RecentEntry(ip, name, false))
+    }
+    saveAllRecentEntries(context, list)
+}
+
+private fun deleteRecentEntry(context: Context, ip: String) {
+    val list = loadRecentEntries(context).toMutableList()
+    list.removeAll { it.ip == ip }
+    saveAllRecentEntries(context, list)
+}
+
+private fun updateRecentEntry(context: Context, ip: String, newName: String?, pinned: Boolean) {
+    val list = loadRecentEntries(context).toMutableList()
+    val idx = list.indexOfFirst { it.ip == ip }
+    if (idx == -1) return
+    val updated = list[idx].copy(name = newName, pinned = pinned)
+    list.removeAt(idx)
+    if (updated.pinned) {
+        list.add(0, updated)
+    } else {
+        val pinnedCount = list.count { it.pinned }
+        list.add(pinnedCount, updated)
+    }
+    saveAllRecentEntries(context, list)
+}
+
+private fun isValidIpv4(ip: String): Boolean {
+    val parts = ip.split(".")
+    if (parts.size != 4) return false
+    return parts.all { part ->
+        if (part.isEmpty() || (part.length > 1 && part.startsWith("0"))) return@all false
+        val num = part.toIntOrNull() ?: return@all false
+        num in 0..255
+    }
+}
+
+private fun parseIpAndPort(input: String): Pair<String, Int?>? {
+    var cleaned = input.trim()
+        .removePrefix("http://")
+        .removePrefix("https://")
+        .trim()
+        .removeSuffix("/")
+    if (cleaned.isBlank()) return null
+    val colonIdx = cleaned.lastIndexOf(':')
+    val colonCount = cleaned.count { it == ':' }
+    var port: Int? = null
+    if (colonIdx > 0 && colonIdx < cleaned.length - 1 && colonCount == 1) {
+        val hostPart = cleaned.substring(0, colonIdx)
+        val portPart = cleaned.substring(colonIdx + 1).toIntOrNull()
+        if (portPart == null || portPart !in 1..65535) return null
+        port = portPart
+        cleaned = hostPart
+    }
+    return if (isValidIpv4(cleaned)) cleaned to port else null
+}
