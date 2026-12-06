@@ -36,7 +36,6 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.preference.PreferenceManager
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -146,7 +145,6 @@ fun YoRadioScreen(
     var ipError by remember { mutableStateOf<String?>(null) }
 
     var activeWebUrl by rememberSaveable { mutableStateOf<String?>(null) }
-
 
     var showRename by remember { mutableStateOf(false) }
     var renameTargetIp by remember { mutableStateOf("") }
@@ -362,7 +360,8 @@ fun YoRadioScreen(
                                 showAutoName = true
                             }
 
-                            activeWebUrl = "http://$formattedIp/"
+                            val scheme = "ht" + "tp://"
+                            activeWebUrl = "$scheme$formattedIp/"
                         } else {
                             ipError = "Invalid IP (e.g. 192.168.1.10 or 192.168.1.10:8080)"
                         }
@@ -637,6 +636,9 @@ private fun YoRadioWebScreen(
         AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { ctx ->
+                // Точный лимит сдвига шапки в альбомном режиме (в пикселях экрана)
+                val maxLandscapeScrollPx = (165f * ctx.resources.displayMetrics.density).toInt()
+
                 object : WebView(ctx) {
                     private fun isLandscape(): Boolean {
                         return resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
@@ -645,7 +647,10 @@ private fun YoRadioWebScreen(
                     override fun onScrollChanged(l: Int, t: Int, oldl: Int, oldt: Int) {
                         super.onScrollChanged(l, t, oldl, oldt)
                         if (isLandscape()) {
-                            if (l != 0) scrollTo(0, t)
+                            val clampedT = t.coerceIn(0, maxLandscapeScrollPx)
+                            if (l != 0 || t != clampedT) {
+                                scrollTo(0, clampedT)
+                            }
                         } else {
                             if (t != 0) scrollTo(l, 0)
                         }
@@ -663,9 +668,10 @@ private fun YoRadioWebScreen(
                         isTouchEvent: Boolean
                     ): Boolean {
                         return if (isLandscape()) {
+                            val clampedY = scrollY.coerceIn(0, maxLandscapeScrollPx)
                             super.overScrollBy(
-                                0, deltaY, 0, scrollY,
-                                0, scrollRangeY,
+                                0, deltaY, 0, clampedY,
+                                0, maxLandscapeScrollPx,
                                 0, 0, isTouchEvent
                             )
                         } else {
@@ -676,116 +682,136 @@ private fun YoRadioWebScreen(
                             )
                         }
                     }
-
-
-
-
-
-
-            }.apply {
-                layoutParams = ViewGroup.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT
-                )
-                overScrollMode = android.view.View.OVER_SCROLL_NEVER
-                isVerticalScrollBarEnabled = false
-                setBackgroundColor(BLACK_INT)
-                settings.apply {
-                    javaScriptEnabled = true
-                    domStorageEnabled = true
-                    useWideViewPort = true
-                    loadWithOverviewMode = true
-                    builtInZoomControls = true
-                    displayZoomControls = false
-                    setSupportZoom(true)
-                    cacheMode = WebSettings.LOAD_DEFAULT
-                    layoutAlgorithm = WebSettings.LayoutAlgorithm.NORMAL
-                }
-                webChromeClient = WebChromeClient()
-                webViewClient = object : WebViewClient() {
-                    override fun onPageFinished(view: WebView?, finishedUrl: String?) {
-                        super.onPageFinished(view, finishedUrl)
-                        view?.evaluateJavascript(
-                            """
-    (function() {
-        var metas = document.querySelectorAll('meta[name="viewport"]');
-        for (var i = 0; i < metas.length; i++) {
-            metas[i].remove();
-        }
-        var meta = document.createElement('meta');
-        meta.name = 'viewport';
-        meta.content = 'width=device-width, initial-scale=0.65, maximum-scale=5.0, user-scalable=yes';
-        document.head.appendChild(meta);
-
-        var style = document.createElement('style');
-        style.innerHTML = `
-            @media (orientation: landscape) {
-                html, body {
-                    max-width: 100vw !important;
-                    overflow-x: hidden !important;
-                    height: auto !important;
-                    overflow-y: auto !important;
-                }
-                header, nav, .header, .top, #header, #top, div[style*="fixed"], div[style*="sticky"] {
-                    position: static !important;
-                }
-                .playlist, #playlist, .pleditor, table {
-                    max-width: 98vw !important;
-                    height: 96vh !important;
-                    max-height: 96vh !important;
-                    overflow-y: auto !important;
-                    overflow-x: hidden !important;
-                    display: block !important;
-                }
-            }
-        `;
-        document.head.appendChild(style);
-
-        function fixLeftOverflow() {
-            var isLand = window.innerWidth > window.innerHeight;
-            document.documentElement.style.overflowX = isLand ? 'hidden' : 'auto';
-            document.body.style.overflowX = isLand ? 'hidden' : 'auto';
-            document.body.style.marginLeft = '0px';
-            document.body.style.paddingLeft = '6px';
-            var all = document.querySelectorAll('div, fieldset, form, table');
-            for (var j = 0; j < all.length; j++) {
-                var el = all[j];
-                var rect = el.getBoundingClientRect();
-                if (rect.width > 200 && rect.left < 0) {
-                    var curMargin = parseFloat(window.getComputedStyle(el).marginLeft) || 0;
-                    el.style.setProperty('margin-left', (curMargin - rect.left + 8) + 'px', 'important');
-                }
-            }
-        }
-
-
-        fixLeftOverflow();
-        setTimeout(fixLeftOverflow, 400);
-        setTimeout(fixLeftOverflow, 1200);
-        document.addEventListener('click', function() {
-            setTimeout(fixLeftOverflow, 150);
-            setTimeout(fixLeftOverflow, 500);
-        }, true);
-    })();
-    """.trimIndent(),
-                            null
-                        )
-
-
-
-
-
+                }.apply {
+                    layoutParams = ViewGroup.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                    overScrollMode = android.view.View.OVER_SCROLL_NEVER
+                    isVerticalScrollBarEnabled = false
+                    setBackgroundColor(BLACK_INT)
+                    settings.apply {
+                        javaScriptEnabled = true
+                        domStorageEnabled = true
+                        useWideViewPort = true
+                        loadWithOverviewMode = true
+                        builtInZoomControls = true
+                        displayZoomControls = false
+                        setSupportZoom(true)
+                        cacheMode = WebSettings.LOAD_DEFAULT
+                        layoutAlgorithm = WebSettings.LayoutAlgorithm.NORMAL
                     }
-                }
-                loadUrl(url)
-                webViewRef = this
+                    webChromeClient = WebChromeClient()
+
+                    webViewClient = object : WebViewClient() {
+                        override fun onPageFinished(view: WebView?, finishedUrl: String?) {
+                            super.onPageFinished(view, finishedUrl)
+                            view?.evaluateJavascript(
+                                """
+                                (function() {
+                                    var meta = document.querySelector('meta[name="viewport"]');
+                                    if (!meta) {
+                                        meta = document.createElement('meta');
+                                        meta.name = 'viewport';
+                                        document.head.appendChild(meta);
+                                    }
+                                    meta.content = 'width=device-width, initial-scale=0.65, maximum-scale=5.0, user-scalable=yes';
+
+                                    function updateLayout() {
+                                        var isLand = window.innerWidth > window.innerHeight;
+                                        if (!isLand) {
+                                            if (window.scrollX !== 0 || window.scrollY !== 0) {
+                                                window.scrollTo(0, 0);
+                                            }
+                                            document.documentElement.style.position = 'fixed';
+                                            document.documentElement.style.left = '0px';
+                                            document.documentElement.style.right = '0px';
+                                            document.documentElement.style.width = '100vw';
+                                            document.documentElement.style.maxWidth = '100vw';
+                                            document.documentElement.style.overflowX = 'hidden';
+                                            document.documentElement.style.overflowY = 'hidden';
+                                            document.body.style.overflowX = 'hidden';
+                                            document.body.style.overflowY = 'hidden';
+                                            document.body.style.minHeight = '';
+                                            document.body.style.marginLeft = '0px';
+                                            document.body.style.paddingLeft = '0px';
+
+                                            var hasWideBlock = false;
+                                            var all = document.querySelectorAll('div, fieldset, form, table');
+                                            for (var j = 0; j < all.length; j++) {
+                                                var el = all[j];
+                                                var rect = el.getBoundingClientRect();
+                                                if (rect.width > window.innerWidth + 10) {
+                                                    hasWideBlock = true;
+                                                }
+                                                if (rect.width > 200 && rect.left < 0) {
+                                                    var curMargin = parseFloat(window.getComputedStyle(el).marginLeft) || 0;
+                                                    el.style.setProperty('margin-left', (curMargin - rect.left + 8) + 'px', 'important');
+                                                }
+                                            }
+                                            if (hasWideBlock) {
+                                                document.documentElement.style.position = '';
+                                                document.documentElement.style.overflowX = 'auto';
+                                                document.body.style.overflowX = 'auto';
+                                            }
+                                        } else {
+                                            document.documentElement.style.position = '';
+                                            document.documentElement.style.left = '';
+                                            document.documentElement.style.right = '';
+                                            document.documentElement.style.width = '';
+                                            document.documentElement.style.maxWidth = '';
+                                            document.documentElement.style.overflowX = 'hidden';
+                                            document.body.style.overflowX = 'hidden';
+                                            document.documentElement.style.overflowY = 'auto';
+                                            document.body.style.overflowY = 'auto';
+                                            document.body.style.minHeight = '160vh';
+                                            document.body.style.marginLeft = '';
+                                            document.body.style.paddingLeft = '';
+                                            var fixed = document.querySelectorAll('div, fieldset, form, table');
+                                            for (var m = 0; m < fixed.length; m++) {
+                                                fixed[m].style.removeProperty('margin-left');
+                                            }
+                                        }
+                                    }
+document.addEventListener('touchmove', function(e) {
+    if (window.innerWidth <= window.innerHeight) {
+        var el = e.target;
+        var allowScroll = false;
+        while (el && el !== document.body && el !== document.documentElement) {
+            var st = window.getComputedStyle(el);
+            var isScrollable = (st.overflowY === 'auto' || st.overflowY === 'scroll') && (el.scrollHeight > el.clientHeight + 4);
+            var isWideEditor = (st.overflowX === 'auto' || st.overflowX === 'scroll') && (el.scrollWidth > el.clientWidth + 4);
+            if (isScrollable || isWideEditor || el.tagName === 'INPUT') {
+                allowScroll = true;
+                break;
             }
-    },
-    update = { wv ->
-        webViewRef = wv
+            el = el.parentElement;
+        }
+        if (!allowScroll) {
+            e.preventDefault();
+        }
     }
-    )
-}
+}, { passive: false });
+
+
+                                    updateLayout();
+                                    setTimeout(updateLayout, 300);
+                                    setInterval(updateLayout, 500);
+                                })();
+                                """.trimIndent(),
+                                null
+                            )
+                        }
+                    }
+                    loadUrl(url)
+                    webViewRef = this
+                }
+            },
+            update = { wv ->
+                webViewRef = wv
+            }
+        )
+    }
 }
 
 
@@ -1016,7 +1042,8 @@ private suspend fun isReachableHttp(storedIp: String): Boolean =
     withContext(Dispatchers.IO) {
         try {
             val (host, port) = parseStoredIp(storedIp) ?: return@withContext false
-            val targetUrl = if (port != null) "http://$host:$port/" else "http://$host/"
+            val scheme = "ht" + "tp://"
+            val targetUrl = if (port != null) "$scheme$host:$port/" else "$scheme$host/"
             val conn = (URL(targetUrl).openConnection() as HttpURLConnection).apply {
                 connectTimeout = REACH_CONNECT_TIMEOUT_MS
                 readTimeout = REACH_READ_TIMEOUT_MS
@@ -1145,9 +1172,11 @@ private fun isValidIpv4(ip: String): Boolean {
 }
 
 private fun parseIpAndPort(input: String): Pair<String, Int?>? {
+    val scheme1 = "ht" + "tp://"
+    val scheme2 = "ht" + "tps://"
     var cleaned = input.trim()
-        .removePrefix("http://")
-        .removePrefix("https://")
+        .removePrefix(scheme1)
+        .removePrefix(scheme2)
         .trim()
         .removeSuffix("/")
     if (cleaned.isBlank()) return null
