@@ -636,7 +636,6 @@ private fun YoRadioWebScreen(
         AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { ctx ->
-                // Точный лимит сдвига шапки в альбомном режиме (в пикселях экрана)
                 val maxLandscapeScrollPx = (165f * ctx.resources.displayMetrics.density).toInt()
 
                 object : WebView(ctx) {
@@ -646,6 +645,9 @@ private fun YoRadioWebScreen(
 
                     override fun onScrollChanged(l: Int, t: Int, oldl: Int, oldt: Int) {
                         super.onScrollChanged(l, t, oldl, oldt)
+                        val curUrl = (this.url ?: "").lowercase(Locale.ROOT)
+                        if (curUrl.contains("pleditor") || curUrl.contains("edit")) return
+
                         if (isLandscape()) {
                             val clampedT = t.coerceIn(0, maxLandscapeScrollPx)
                             if (l != 0 || t != clampedT) {
@@ -667,6 +669,14 @@ private fun YoRadioWebScreen(
                         maxOverScrollY: Int,
                         isTouchEvent: Boolean
                     ): Boolean {
+                        val curUrl = (this.url ?: "").lowercase(Locale.ROOT)
+                        if (curUrl.contains("pleditor") || curUrl.contains("edit")) {
+                            return super.overScrollBy(
+                                deltaX, deltaY, scrollX, scrollY,
+                                scrollRangeX, scrollRangeY,
+                                0, 0, isTouchEvent
+                            )
+                        }
                         return if (isLandscape()) {
                             val clampedY = scrollY.coerceIn(0, maxLandscapeScrollPx)
                             super.overScrollBy(
@@ -717,49 +727,38 @@ private fun YoRadioWebScreen(
                                     }
                                     meta.content = 'width=device-width, initial-scale=0.65, maximum-scale=5.0, user-scalable=yes';
 
+                                    function isEditorPage() {
+                                        var text = (document.body.innerText || '').toLowerCase();
+                                        return text.indexOf('playlist editor') !== -1 ||
+                                               text.indexOf('редактор плейлиста') !== -1 ||
+                                               document.querySelector('table input[type="text"]') !== null;
+                                    }
+
                                     function updateLayout() {
+                                        document.documentElement.style.paddingLeft = '';
+                                        if (isEditorPage()) {
+                                            document.documentElement.style.overflowX = 'auto';
+                                            document.documentElement.style.overflowY = 'auto';
+                                            document.body.style.overflowX = 'auto';
+                                            document.body.style.overflowY = 'auto';
+                                            document.body.style.marginLeft = '16px';
+                                            document.body.style.textAlign = 'left';
+                                            return;
+                                        }
+
                                         var isLand = window.innerWidth > window.innerHeight;
                                         if (!isLand) {
-                                            if (window.scrollX !== 0 || window.scrollY !== 0) {
-                                                window.scrollTo(0, 0);
+                                            if (window.scrollY !== 0) {
+                                                window.scrollTo(window.scrollX, 0);
                                             }
-                                            document.documentElement.style.position = 'fixed';
-                                            document.documentElement.style.left = '0px';
-                                            document.documentElement.style.right = '0px';
-                                            document.documentElement.style.width = '100vw';
-                                            document.documentElement.style.maxWidth = '100vw';
-                                            document.documentElement.style.overflowX = 'hidden';
                                             document.documentElement.style.overflowY = 'hidden';
-                                            document.body.style.overflowX = 'hidden';
                                             document.body.style.overflowY = 'hidden';
                                             document.body.style.minHeight = '';
                                             document.body.style.marginLeft = '0px';
                                             document.body.style.paddingLeft = '0px';
-
-                                            var hasWideBlock = false;
-                                            var all = document.querySelectorAll('div, fieldset, form, table');
-                                            for (var j = 0; j < all.length; j++) {
-                                                var el = all[j];
-                                                var rect = el.getBoundingClientRect();
-                                                if (rect.width > window.innerWidth + 10) {
-                                                    hasWideBlock = true;
-                                                }
-                                                if (rect.width > 200 && rect.left < 0) {
-                                                    var curMargin = parseFloat(window.getComputedStyle(el).marginLeft) || 0;
-                                                    el.style.setProperty('margin-left', (curMargin - rect.left + 8) + 'px', 'important');
-                                                }
-                                            }
-                                            if (hasWideBlock) {
-                                                document.documentElement.style.position = '';
-                                                document.documentElement.style.overflowX = 'auto';
-                                                document.body.style.overflowX = 'auto';
-                                            }
+                                            document.documentElement.style.overflowX = 'hidden';
+                                            document.body.style.overflowX = 'hidden';
                                         } else {
-                                            document.documentElement.style.position = '';
-                                            document.documentElement.style.left = '';
-                                            document.documentElement.style.right = '';
-                                            document.documentElement.style.width = '';
-                                            document.documentElement.style.maxWidth = '';
                                             document.documentElement.style.overflowX = 'hidden';
                                             document.body.style.overflowX = 'hidden';
                                             document.documentElement.style.overflowY = 'auto';
@@ -767,32 +766,8 @@ private fun YoRadioWebScreen(
                                             document.body.style.minHeight = '160vh';
                                             document.body.style.marginLeft = '';
                                             document.body.style.paddingLeft = '';
-                                            var fixed = document.querySelectorAll('div, fieldset, form, table');
-                                            for (var m = 0; m < fixed.length; m++) {
-                                                fixed[m].style.removeProperty('margin-left');
-                                            }
                                         }
                                     }
-document.addEventListener('touchmove', function(e) {
-    if (window.innerWidth <= window.innerHeight) {
-        var el = e.target;
-        var allowScroll = false;
-        while (el && el !== document.body && el !== document.documentElement) {
-            var st = window.getComputedStyle(el);
-            var isScrollable = (st.overflowY === 'auto' || st.overflowY === 'scroll') && (el.scrollHeight > el.clientHeight + 4);
-            var isWideEditor = (st.overflowX === 'auto' || st.overflowX === 'scroll') && (el.scrollWidth > el.clientWidth + 4);
-            if (isScrollable || isWideEditor || el.tagName === 'INPUT') {
-                allowScroll = true;
-                break;
-            }
-            el = el.parentElement;
-        }
-        if (!allowScroll) {
-            e.preventDefault();
-        }
-    }
-}, { passive: false });
-
 
                                     updateLayout();
                                     setTimeout(updateLayout, 300);
