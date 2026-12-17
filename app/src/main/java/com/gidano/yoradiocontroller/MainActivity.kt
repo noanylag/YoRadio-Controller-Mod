@@ -38,6 +38,14 @@ import androidx.preference.PreferenceManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import java.net.Inet4Address
+
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
@@ -164,6 +172,9 @@ fun YoRadioScreen(
     var showImportDialog by remember { mutableStateOf(false) }
     var pendingImportUri by remember { mutableStateOf<Uri?>(null) }
     var showAbout by remember { mutableStateOf(false) }
+    var showScanDialog by remember { mutableStateOf(false) }
+    var isScanning by remember { mutableStateOf(false) }
+    var foundDevices by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
 
     fun labelOf(entry: RecentEntry): String {
         return entry.name?.takeIf { it.isNotBlank() } ?: entry.ip
@@ -303,7 +314,6 @@ fun YoRadioScreen(
                         onCheckedChange = onDarkThemeChange
                     )
                 }
-
                 Spacer(modifier = Modifier.height(16.dp))
 
                 Text(
@@ -338,40 +348,61 @@ fun YoRadioScreen(
 
                 Spacer(modifier = Modifier.height(12.dp))
 
-                Button(
-                    onClick = {
-                        val parsed = parseIpAndPort(ipAddress)
-                        if (parsed != null) {
-                            val (host, port) = parsed
-                            ipError = null
-                            val formattedIp = if (port != null) "$host:$port" else host
-                            val isNew = recentList.none { it.ip == formattedIp }
-
-                            commitPendingUndoIfAny()
-                            saveRecentEntry(context, formattedIp)
-                            recentList.clear()
-                            recentList.addAll(loadRecentEntries(context))
-                            reachMap[formattedIp] = ReachStatus.Checking
-                            refreshReachabilityFor(formattedIp)
-
-                            if (isNew) {
-                                autoNameTargetIp = formattedIp
-                                autoNameValue = suggestAutoName(recentList)
-                                showAutoName = true
-                            }
-
-                            val scheme = "ht" + "tp://"
-                            activeWebUrl = "$scheme$formattedIp/"
-                        } else {
-                            ipError = "Invalid IP (e.g. 192.168.1.10 or 192.168.1.10:8080)"
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth()
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Text("Connect")
+                    Button(
+                        onClick = {
+                            val parsed = parseIpAndPort(ipAddress)
+                            if (parsed != null) {
+                                val (host, port) = parsed
+                                ipError = null
+                                val formattedIp = if (port != null) "$host:$port" else host
+                                val isNew = recentList.none { it.ip == formattedIp }
+
+                                commitPendingUndoIfAny()
+                                saveRecentEntry(context, formattedIp)
+                                recentList.clear()
+                                recentList.addAll(loadRecentEntries(context))
+                                reachMap[formattedIp] = ReachStatus.Checking
+                                refreshReachabilityFor(formattedIp)
+
+                                if (isNew) {
+                                    autoNameTargetIp = formattedIp
+                                    autoNameValue = suggestAutoName(recentList)
+                                    showAutoName = true
+                                }
+
+                                val scheme = "ht" + "tp://"
+                                activeWebUrl = "$scheme$formattedIp/"
+                            } else {
+                                ipError = "Invalid IP (e.g. 192.168.1.10 or 192.168.1.10:8080)"
+                            }
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Connect")
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            showScanDialog = true
+                            isScanning = true
+                            foundDevices = emptyList()
+                            coroutineScope.launch {
+                                foundDevices = scanNetworkForYoRadio(context)
+                                isScanning = false
+                            }
+                        }
+                    ) {
+                        Text("Scan")
+                    }
                 }
 
+
                 if (recentList.isNotEmpty()) {
+
                     Spacer(modifier = Modifier.height(14.dp))
                     Text(
                         text = "Recent",
@@ -420,68 +451,107 @@ fun YoRadioScreen(
             onImport = { openDocLauncher.launch(arrayOf("application/json", "text/*")) }
         )
     }
+    if (showScanDialog) {
+        val view = LocalView.current
+        DisposableEffect(isScanning) {
+            val window = (view.context as? ComponentActivity)?.window
+            if (isScanning) {
+                window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            } else {
+                window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+            onDispose {
+                window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+        }
 
-    if (showImportDialog) {
-        val uri = pendingImportUri
+        val newDevices = foundDevices.filter { (ip, _) -> recentList.none { it.ip == ip } }
+
         AlertDialog(
-            onDismissRequest = {
-                showImportDialog = false
-                pendingImportUri = null
-            },
-            title = { Text("Import backup") },
-            text = { Text("How should the imported list be applied?") },
-            confirmButton = {
-                TextButton(onClick = {
-                    showImportDialog = false
-                    pendingImportUri = null
-                    if (uri != null) {
-                        coroutineScope.launch {
-                            val imported = importFromUri(context, uri)
-                            if (imported != null) {
-                                commitPendingUndoIfAny()
-                                applyImport(context, recentList, reachMap, imported, ImportMode.Merge)
-                                refreshAllReachability(recentList.map { it.ip })
-                                snackbarHostState.showSnackbar("Merged ${imported.size} items")
-                            } else {
-                                snackbarHostState.showSnackbar("Invalid backup file")
+            onDismissRequest = { showScanDialog = false },
+            title = { Text("Search YoRadio in network") },
+            text = {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    if (isScanning) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
+                            Text("Scanning local Wi-Fi network...")
+                        }
+                    } else if (foundDevices.isEmpty()) {
+                        Text("No YoRadio devices found. Check that your phone is connected to the same Wi-Fi network.")
+                    } else {
+                        Text(
+                            text = "Found ${foundDevices.size} device(s). Tap to add:",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color.Gray
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        foundDevices.forEach { (foundIp, title) ->
+                            val alreadyAdded = recentList.any { it.ip == foundIp }
+                            TextButton(
+                                onClick = {
+                                    ipAddress = foundIp
+                                    ipError = null
+                                    if (!alreadyAdded) {
+                                        commitPendingUndoIfAny()
+                                        saveRecentEntry(context, foundIp)
+                                        recentList.clear()
+                                        recentList.addAll(loadRecentEntries(context))
+                                        val autoName = suggestAutoName(recentList)
+                                        updateRecentEntry(context, foundIp, autoName, false)
+                                        recentList.clear()
+                                        recentList.addAll(loadRecentEntries(context))
+                                        refreshReachabilityFor(foundIp)
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = if (alreadyAdded) "$title — $foundIp (Added)" else "$title — $foundIp",
+                                    modifier = Modifier.fillMaxWidth(),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    color = if (alreadyAdded) Color.Gray else MaterialTheme.colorScheme.primary
+                                )
                             }
                         }
                     }
-                }) {
-                    Text("Merge")
                 }
             },
-            dismissButton = {
-                Row {
-                    TextButton(onClick = {
-                        showImportDialog = false
-                        pendingImportUri = null
-                        if (uri != null) {
-                            coroutineScope.launch {
-                                val imported = importFromUri(context, uri)
-                                if (imported != null) {
-                                    commitPendingUndoIfAny()
-                                    applyImport(context, recentList, reachMap, imported, ImportMode.Replace)
-                                    refreshAllReachability(recentList.map { it.ip })
-                                    snackbarHostState.showSnackbar("Replaced with ${imported.size} items")
-                                } else {
-                                    snackbarHostState.showSnackbar("Invalid backup file")
-                                }
+            confirmButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (!isScanning && newDevices.isNotEmpty()) {
+                        TextButton(onClick = {
+                            commitPendingUndoIfAny()
+                            newDevices.forEach { (foundIp, _) ->
+                                saveRecentEntry(context, foundIp)
+                                recentList.clear()
+                                recentList.addAll(loadRecentEntries(context))
+                                val autoName = suggestAutoName(recentList)
+                                updateRecentEntry(context, foundIp, autoName, false)
+                                recentList.clear()
+                                recentList.addAll(loadRecentEntries(context))
+                                refreshReachabilityFor(foundIp)
                             }
+                            if (ipAddress.isBlank()) {
+                                ipAddress = newDevices.first().first
+                            }
+                            showScanDialog = false
+                        }) {
+                            Text("Add all (${newDevices.size})")
                         }
-                    }) {
-                        Text("Replace")
                     }
-                    TextButton(onClick = {
-                        showImportDialog = false
-                        pendingImportUri = null
-                    }) {
-                        Text("Cancel")
+                    TextButton(onClick = { showScanDialog = false }) {
+                        Text("Close")
                     }
                 }
             }
         )
     }
+
 
     if (showAutoName) {
         AlertDialog(
@@ -537,6 +607,8 @@ fun YoRadioScreen(
                         label = { Text("Name (e.g. Kitchen, Bedroom)") },
                         singleLine = true
                     )
+
+
                     Spacer(modifier = Modifier.height(12.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -1166,4 +1238,123 @@ private fun parseIpAndPort(input: String): Pair<String, Int?>? {
         cleaned = hostPart
     }
     return if (isValidIpv4(cleaned)) cleaned to port else null
+}
+private fun getLocalSubnetPrefix(context: Context): String? {
+    return try {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return null
+        val network = cm.activeNetwork ?: return null
+        val props: LinkProperties = cm.getLinkProperties(network) ?: return null
+        val ipv4 = props.linkAddresses
+            .map { it.address }
+            .firstOrNull { it is Inet4Address && !it.isLoopbackAddress }
+            ?.hostAddress ?: return null
+        val parts = ipv4.split(".")
+        if (parts.size == 4) "${parts[0]}.${parts[1]}.${parts[2]}" else null
+    } catch (_: Throwable) {
+        null
+    }
+}
+
+private suspend fun scanNetworkForYoRadio(context: Context): List<Pair<String, String>> =
+    withContext(Dispatchers.IO) {
+        val prefix = getLocalSubnetPrefix(context) ?: return@withContext emptyList()
+        val allIps = (1..254).map { "$prefix.$it" }
+        val foundMap = LinkedHashMap<String, String>()
+
+        // Шаг 1: быстрая проверка открытого 80-го порта малыми порциями (не забивает роутер)
+        val openPortIps = mutableListOf<String>()
+        val portSem = Semaphore(8)
+        allIps.map { ip ->
+            async {
+                portSem.withPermit {
+                    if (isPortOpen(ip, 80, 450)) ip else null
+                }
+            }
+        }.awaitAll().filterNotNull().forEach { openPortIps.add(it) }
+
+        // Небольшая пауза, чтобы ESP32 освободил сокет после проверки порта
+        kotlinx.coroutines.delay(200)
+
+        // Шаг 2: повторный проход по оставшимся IP на случай спящего Wi-Fi на ESP32
+        val remainingIps = allIps.filter { it !in openPortIps }
+        remainingIps.map { ip ->
+            async {
+                portSem.withPermit {
+                    if (isPortOpen(ip, 80, 700)) ip else null
+                }
+            }
+        }.awaitAll().filterNotNull().forEach { openPortIps.add(it) }
+
+        kotlinx.coroutines.delay(250)
+
+        // Шаг 3: HTTP-запрос отправляем ТОЛЬКО на устройства с открытым 80-м портом (с запасом времени)
+        val httpSem = Semaphore(3)
+        openPortIps.distinct().map { ip ->
+            async {
+                httpSem.withPermit {
+                    checkIfYoRadio(ip, connectMs = 2000, readMs = 2500)
+                        ?: run {
+                            kotlinx.coroutines.delay(300)
+                            checkIfYoRadio(ip, connectMs = 2500, readMs = 3000)
+                        }
+                }
+            }
+        }.awaitAll().filterNotNull().forEach { (ip, title) ->
+            foundMap[ip] = title
+        }
+
+        foundMap.map { it.key to it.value }
+            .sortedBy { it.first.substringAfterLast('.').toIntOrNull() ?: 0 }
+    }
+
+private fun isPortOpen(ip: String, port: Int, timeoutMs: Int): Boolean {
+    return try {
+        java.net.Socket().use { socket ->
+            socket.connect(java.net.InetSocketAddress(ip, port), timeoutMs)
+            true
+        }
+    } catch (_: Throwable) {
+        false
+    }
+}
+
+private fun checkIfYoRadio(ip: String, connectMs: Int = 2000, readMs: Int = 2500): Pair<String, String>? {
+    return try {
+        val scheme = "ht" + "tp://"
+        val conn = (URL("$scheme$ip/").openConnection() as HttpURLConnection).apply {
+            connectTimeout = connectMs
+            readTimeout = readMs
+            instanceFollowRedirects = true
+            useCaches = false
+            requestMethod = "GET"
+            setRequestProperty("Connection", "close")
+        }
+        val code = conn.responseCode
+        if (code in 200..399) {
+            val body = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { reader ->
+                val buf = CharArray(8192)
+                val read = reader.read(buf)
+                if (read > 0) String(buf, 0, read) else ""
+            }
+            conn.disconnect()
+            val lower = body.lowercase(Locale.ROOT)
+            val isYo = lower.contains("yoradio") ||
+                    lower.contains("ёradio") ||
+                    lower.contains("edison") ||
+                    lower.contains("player.js") ||
+                    (lower.contains("style.css") && lower.contains("script.js")) ||
+                    lower.contains("id=\"player\"") ||
+                    lower.contains("class=\"player\"")
+            if (isYo) {
+                val titleMatch = Regex("<title>(.*?)</title>", RegexOption.IGNORE_CASE).find(body)
+                val title = titleMatch?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() } ?: "YoRadio"
+                return ip to title
+            }
+        } else {
+            conn.disconnect()
+        }
+        null
+    } catch (_: Throwable) {
+        null
+    }
 }
