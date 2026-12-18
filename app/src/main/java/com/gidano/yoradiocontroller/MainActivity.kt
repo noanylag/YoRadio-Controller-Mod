@@ -709,6 +709,11 @@ private fun YoRadioWebScreen(
             modifier = Modifier.fillMaxSize(),
             factory = { ctx ->
                 val maxLandscapeScrollPx = (165f * ctx.resources.displayMetrics.density).toInt()
+                fun isUnrestrictedPageUrl(u: String): Boolean {
+                    return u.contains("pleditor") || u.contains("edit") ||
+                            u.contains("ir") || u.contains("remote") ||
+                            u.contains("settings") || u.contains("setup") || u.contains("config")
+                }
 
                 object : WebView(ctx) {
                     private fun isLandscape(): Boolean {
@@ -718,7 +723,8 @@ private fun YoRadioWebScreen(
                     override fun onScrollChanged(l: Int, t: Int, oldl: Int, oldt: Int) {
                         super.onScrollChanged(l, t, oldl, oldt)
                         val curUrl = (this.url ?: "").lowercase(Locale.ROOT)
-                        if (curUrl.contains("pleditor") || curUrl.contains("edit")) return
+                        if (isUnrestrictedPageUrl(curUrl)) return
+
 
                         if (isLandscape()) {
                             val clampedT = t.coerceIn(0, maxLandscapeScrollPx)
@@ -742,7 +748,8 @@ private fun YoRadioWebScreen(
                         isTouchEvent: Boolean
                     ): Boolean {
                         val curUrl = (this.url ?: "").lowercase(Locale.ROOT)
-                        if (curUrl.contains("pleditor") || curUrl.contains("edit")) {
+                        if (isUnrestrictedPageUrl(curUrl)) {
+
                             return super.overScrollBy(
                                 deltaX, deltaY, scrollX, scrollY,
                                 scrollRangeX, scrollRangeY,
@@ -800,11 +807,21 @@ private fun YoRadioWebScreen(
                                     meta.content = 'width=device-width, initial-scale=0.65, maximum-scale=5.0, user-scalable=yes';
 
                                     function isEditorPage() {
-                                        var text = (document.body.innerText || '').toLowerCase();
-                                        return text.indexOf('playlist editor') !== -1 ||
-                                               text.indexOf('редактор плейлиста') !== -1 ||
-                                               document.querySelector('table input[type="text"]') !== null;
-                                    }
+    var href = (window.location.href || '').toLowerCase();
+    var text = (document.body.innerText || '').toLowerCase();
+    var hasInputs = document.querySelectorAll('input[type="text"], input[type="number"], select').length > 0;
+    return href.indexOf('pleditor') !== -1 ||
+           href.indexOf('edit') !== -1 ||
+           href.indexOf('/ir') !== -1 ||
+           href.indexOf('settings') !== -1 ||
+           text.indexOf('playlist editor') !== -1 ||
+           text.indexOf('редактор плейлиста') !== -1 ||
+           text.indexOf('ir remote') !== -1 ||
+           text.indexOf('программирование пульта') !== -1 ||
+           text.indexOf('ик пульт') !== -1 ||
+           hasInputs;
+}
+
 
                                     function updateLayout() {
                                         document.documentElement.style.paddingLeft = '';
