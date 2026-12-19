@@ -809,31 +809,46 @@ private fun YoRadioWebScreen(
                                     function isEditorPage() {
     var href = (window.location.href || '').toLowerCase();
     var text = (document.body.innerText || '').toLowerCase();
-    var hasInputs = document.querySelectorAll('input[type="text"], input[type="number"], select').length > 0;
     return href.indexOf('pleditor') !== -1 ||
            href.indexOf('edit') !== -1 ||
            href.indexOf('/ir') !== -1 ||
            href.indexOf('settings') !== -1 ||
            text.indexOf('playlist editor') !== -1 ||
            text.indexOf('редактор плейлиста') !== -1 ||
+           text.indexOf('settings') !== -1 ||
+           text.indexOf('настройки') !== -1 ||
            text.indexOf('ir remote') !== -1 ||
-           text.indexOf('программирование пульта') !== -1 ||
-           text.indexOf('ик пульт') !== -1 ||
-           hasInputs;
+           document.querySelector('table input[type="text"]') !== null;
 }
 
+function updateLayout() {
+    document.documentElement.style.paddingLeft = '';
+    if (isEditorPage()) {
+        document.documentElement.style.overflowX = 'auto';
+        document.documentElement.style.overflowY = 'auto';
+        document.body.style.overflowX = 'auto';
+        document.body.style.overflowY = 'auto';
+        document.body.style.marginLeft = '16px';
+        document.body.style.textAlign = 'left';
 
-                                    function updateLayout() {
-                                        document.documentElement.style.paddingLeft = '';
-                                        if (isEditorPage()) {
-                                            document.documentElement.style.overflowX = 'auto';
-                                            document.documentElement.style.overflowY = 'auto';
-                                            document.body.style.overflowX = 'auto';
-                                            document.body.style.overflowY = 'auto';
-                                            document.body.style.marginLeft = '16px';
-                                            document.body.style.textAlign = 'left';
-                                            return;
-                                        }
+               var labels = document.querySelectorAll('div, span, a, button, input');
+        for (var i = 0; i < labels.length; i++) {
+            var el = labels[i];
+            if (el.children.length === 0) {
+                var txt = (el.innerText || el.value || '').trim().toUpperCase();
+                if (txt === 'CONNECT' || txt === 'DISCONNECT' || txt === 'SCAN' || txt === 'DONE') {
+                    el.style.setProperty('font-size', '12px', 'important');
+                    el.style.setProperty('letter-spacing', '0px', 'important');
+                    el.style.setProperty('padding-left', '2px', 'important');
+                    el.style.setProperty('padding-right', '2px', 'important');
+                }
+            }
+        }
+
+        return;
+    }
+
+
 
                                         var isLand = window.innerWidth > window.innerHeight;
                                         if (!isLand) {
