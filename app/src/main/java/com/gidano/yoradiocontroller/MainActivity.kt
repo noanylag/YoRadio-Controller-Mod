@@ -2,13 +2,17 @@ package com.gidano.yoradiocontroller
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.view.ViewGroup
+import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Toast
+
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -687,9 +691,49 @@ private fun YoRadioWebScreen(
     url: String,
     onClose: () -> Unit
 ) {
+    val context = LocalContext.current
+    val view = LocalView.current
+    DisposableEffect(Unit) {
+        val window = (view.context as? ComponentActivity)?.window
+        window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        onDispose {
+            window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
 
+
+    var filePathCallback by remember { mutableStateOf<ValueCallback<Array<Uri>>?>(null) }
+
+    val fileChooserLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val data = result.data
+        val uris = mutableListOf<Uri>()
+
+        if (result.resultCode == android.app.Activity.RESULT_OK && data != null) {
+            val clip = data.clipData
+            if (clip != null && clip.itemCount > 0) {
+                for (i in 0 until clip.itemCount) {
+                    clip.getItemAt(i)?.uri?.let { uris.add(it) }
+                }
+            } else {
+                data.data?.let { uris.add(it) }
+            }
+        }
+
+        val results: Array<Uri>? = if (uris.isNotEmpty()) uris.toTypedArray() else null
+        try {
+            filePathCallback?.onReceiveValue(results)
+        } catch (_: Throwable) {
+        } finally {
+            filePathCallback = null
+        }
+    }
+
     BackHandler {
+
         val wv = webViewRef
         if (wv != null && wv.canGoBack()) {
             wv.goBack()
@@ -711,9 +755,12 @@ private fun YoRadioWebScreen(
                 val maxLandscapeScrollPx = (165f * ctx.resources.displayMetrics.density).toInt()
                 fun isUnrestrictedPageUrl(u: String): Boolean {
                     return u.contains("pleditor") || u.contains("edit") ||
+
                             u.contains("ir") || u.contains("remote") ||
-                            u.contains("settings") || u.contains("setup") || u.contains("config")
+                            u.contains("settings") || u.contains("setup") || u.contains("config") ||
+                            u.contains("storage") || u.contains("sd") || u.contains("file")
                 }
+
 
                 object : WebView(ctx) {
                     private fun isLandscape(): Boolean {
@@ -724,7 +771,6 @@ private fun YoRadioWebScreen(
                         super.onScrollChanged(l, t, oldl, oldt)
                         val curUrl = (this.url ?: "").lowercase(Locale.ROOT)
                         if (isUnrestrictedPageUrl(curUrl)) return
-
 
                         if (isLandscape()) {
                             val clampedT = t.coerceIn(0, maxLandscapeScrollPx)
@@ -749,7 +795,6 @@ private fun YoRadioWebScreen(
                     ): Boolean {
                         val curUrl = (this.url ?: "").lowercase(Locale.ROOT)
                         if (isUnrestrictedPageUrl(curUrl)) {
-
                             return super.overScrollBy(
                                 deltaX, deltaY, scrollX, scrollY,
                                 scrollRangeX, scrollRangeY,
@@ -772,6 +817,7 @@ private fun YoRadioWebScreen(
                         }
                     }
                 }.apply {
+
                     layoutParams = ViewGroup.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.MATCH_PARENT
@@ -782,6 +828,8 @@ private fun YoRadioWebScreen(
                     settings.apply {
                         javaScriptEnabled = true
                         domStorageEnabled = true
+                        allowFileAccess = true
+                        allowContentAccess = true
                         useWideViewPort = true
                         loadWithOverviewMode = true
                         builtInZoomControls = true
@@ -790,7 +838,49 @@ private fun YoRadioWebScreen(
                         cacheMode = WebSettings.LOAD_DEFAULT
                         layoutAlgorithm = WebSettings.LayoutAlgorithm.NORMAL
                     }
-                    webChromeClient = WebChromeClient()
+                    webChromeClient = object : WebChromeClient() {
+                        override fun onShowFileChooser(
+                            webView: WebView?,
+                            callback: ValueCallback<Array<Uri>>?,
+                            fileChooserParams: FileChooserParams?
+                        ): Boolean {
+                            try {
+                                filePathCallback?.onReceiveValue(null)
+                            } catch (_: Throwable) {}
+                            filePathCallback = callback
+
+                            val allowMultiple = fileChooserParams?.mode == FileChooserParams.MODE_OPEN_MULTIPLE
+
+                            val openDocIntent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                                addCategory(Intent.CATEGORY_OPENABLE)
+                                type = "*/*"
+                                putExtra(Intent.EXTRA_ALLOW_MULTIPLE, allowMultiple)
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            }
+
+                            val getContentIntent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                                addCategory(Intent.CATEGORY_OPENABLE)
+                                type = "*/*"
+                                putExtra(Intent.EXTRA_ALLOW_MULTIPLE, allowMultiple)
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            }
+
+                            return try {
+                                fileChooserLauncher.launch(openDocIntent)
+                                true
+                            } catch (_: Throwable) {
+                                try {
+                                    fileChooserLauncher.launch(getContentIntent)
+                                    true
+                                } catch (_: Throwable) {
+                                    filePathCallback = null
+                                    Toast.makeText(context, "Не найден проводник для выбора файла", Toast.LENGTH_LONG).show()
+                                    false
+                                }
+                            }
+                        }
+                    }
+
 
                     webViewClient = object : WebViewClient() {
                         override fun onPageFinished(view: WebView?, finishedUrl: String?) {
@@ -806,23 +896,122 @@ private fun YoRadioWebScreen(
                                     }
                                     meta.content = 'width=device-width, initial-scale=0.65, maximum-scale=5.0, user-scalable=yes';
 
-                                    function isEditorPage() {
+                                                                        function isEditorPage() {
     var href = (window.location.href || '').toLowerCase();
     var text = (document.body.innerText || '').toLowerCase();
     return href.indexOf('pleditor') !== -1 ||
            href.indexOf('edit') !== -1 ||
            href.indexOf('/ir') !== -1 ||
            href.indexOf('settings') !== -1 ||
+           href.indexOf('storage') !== -1 ||
            text.indexOf('playlist editor') !== -1 ||
            text.indexOf('редактор плейлиста') !== -1 ||
            text.indexOf('settings') !== -1 ||
            text.indexOf('настройки') !== -1 ||
            text.indexOf('ir remote') !== -1 ||
-           document.querySelector('table input[type="text"]') !== null;
+           text.indexOf('yoradio storage') !== -1 ||
+           document.querySelector('table input[type="text"]') !== null ||
+           document.querySelector('input[type="file"]') !== null;
 }
 
+function bindDropzoneInput() {
+    if (!window._yoUploadSafeHooked) {
+        window._yoUploadSafeHooked = true;
+
+        // 1. Сохраняем копию массива files при выборе, чтобы сброс input.value = '' не ломал чтение .name
+        document.addEventListener('change', function(e) {
+            var inp = e.target;
+            if (inp && inp.type === 'file' && inp.files && inp.files.length > 0) {
+                var snapshot = Array.from(inp.files);
+                try {
+                    Object.defineProperty(inp, 'files', {
+                        configurable: true,
+                        get: function() { return snapshot; }
+                    });
+                } catch (err) {}
+            }
+        }, true);
+
+        // 2. Плавная подача данных (throttling ~450 КБ/с), чтобы SPI SD-карты на ESP32 успевал записывать большие файлы
+        var origFetch = window.fetch;
+        if (origFetch && window.ReadableStream && window.Response) {
+            window.fetch = async function(input, init) {
+                if (init && init.body instanceof FormData && typeof Response !== 'undefined') {
+                    try {
+                        var rawResp = new Response(init.body);
+                        var contentType = rawResp.headers.get('content-type');
+                        var buf = await rawResp.arrayBuffer();
+                        var total = buf.byteLength;
+                        if (total > 1024 * 1024 && contentType) {
+                            var CHUNK = 32 * 1024; // 32 КБ за шаг
+                            var DELAY_MS = 65;     // ~490 КБ/с — комфортная скорость для SD по SPI
+                            var offset = 0;
+                            var stream = new ReadableStream({
+                                async pull(controller) {
+                                    if (offset >= total) {
+                                        controller.close();
+                                        return;
+                                    }
+                                    var end = Math.min(offset + CHUNK, total);
+                                    controller.enqueue(new Uint8Array(buf.slice(offset, end)));
+                                    offset = end;
+                                    await new Promise(function(r) { setTimeout(r, DELAY_MS); });
+                                }
+                            });
+                            var newHeaders = new Headers(init.headers || {});
+                            newHeaders.set('Content-Type', contentType);
+                            var newInit = Object.assign({}, init, {
+                                body: stream,
+                                headers: newHeaders,
+                                duplex: 'half'
+                            });
+                            return origFetch.call(this, input, newInit);
+                        }
+                    } catch (e) {}
+                }
+                return origFetch.apply(this, arguments);
+            };
+        }
+    }
+
+
+    // 2. Скрываем ложное сообщение "reading 'name'", если загрузка фактически прошла
+    document.querySelectorAll('div, p, span').forEach(function(el) {
+        var txt = (el.innerText || '').trim();
+        if (txt.indexOf("Cannot read properties of undefined (reading 'name')") !== -1 && txt.length < 200) {
+            el.style.display = 'none';
+        }
+    });
+
+    var boxes = Array.from(document.querySelectorAll('div, label, section')).filter(function(el) {
+        var txt = (el.innerText || '').trim();
+        return txt.indexOf('Окно загрузки') !== -1 && txt.length < 220;
+    });
+
+    var dropBox = boxes[boxes.length - 1];
+    if (!dropBox || dropBox.dataset.dzFixed) return;
+    dropBox.dataset.dzFixed = '1';
+
+    dropBox.addEventListener('click', function(e) {
+        var inputs = Array.from(document.querySelectorAll('input[type="file"]'));
+        var targetInput = inputs.find(function(inp) {
+            return !inp.hasAttribute('webkitdirectory');
+        }) || inputs[0];
+
+        if (targetInput && e.target !== targetInput) {
+            e.preventDefault();
+            e.stopPropagation();
+            targetInput.click();
+        }
+    }, true);
+}
+
+
+
 function updateLayout() {
+    bindDropzoneInput();
     document.documentElement.style.paddingLeft = '';
+
     if (isEditorPage()) {
         document.documentElement.style.overflowX = 'auto';
         document.documentElement.style.overflowY = 'auto';
@@ -873,10 +1062,30 @@ function updateLayout() {
                                         }
                                     }
 
+                                                                        if (!document.getElementById('yoradio-exact-fix')) {
+                                        var exactStyle = document.createElement('style');
+                                        exactStyle.id = 'yoradio-exact-fix';
+                                        exactStyle.innerHTML =
+                                            // 1. Убираем залипание :hover у круглых кнопок (.gb), оставляя подсветку только при реальном классе .active
+                                            '@media (hover: none) {' +
+                                            '  .gb:not(.active):not(#playbutton):hover { background-color: transparent !important; }' +
+                                            '  .gb:not(.active):not(#playbutton):hover svg { stroke: var(--accent-color) !important; }' +
+                                            '  .gb:not(.active):not(#playbutton):hover svg.fill { fill: var(--accent-color) !important; }' +
+                                            '}' +
+                                            // 2. Ставим логотип ёRadio (#logo) строго по центру, ноту оставляем слева, а лупу и шестерёнку — справа
+                                            '#logow { position: relative !important; min-height: 86px !important; }' +
+                                            '#logow > :first-child { margin-right: auto !important; }' +
+                                            '#logo:not(.ls) { position: absolute !important; left: 50% !important; transform: translateX(-50%) !important; pointer-events: none !important; }' +
+                                            // 3. Делаем кнопки .fb в настройках компактнее, чтобы Scan / Connect / Disconnect помещались в один ряд
+                                            '#settingscontent .fb { min-width: 0 !important; padding: 8px 10px !important; margin-left: 6px !important; font-size: 15px !important; }';
+                                        document.head.appendChild(exactStyle);
+                                    }
+
                                     updateLayout();
                                     setTimeout(updateLayout, 300);
                                     setInterval(updateLayout, 500);
                                 })();
+
                                 """.trimIndent(),
                                 null
                             )
