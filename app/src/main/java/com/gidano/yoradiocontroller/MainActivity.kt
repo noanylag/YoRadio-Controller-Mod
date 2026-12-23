@@ -824,7 +824,10 @@ private fun YoRadioWebScreen(
                     )
                     overScrollMode = android.view.View.OVER_SCROLL_NEVER
                     isVerticalScrollBarEnabled = false
+                    isLongClickable = false
+                    setOnLongClickListener { true }
                     setBackgroundColor(BLACK_INT)
+
                     settings.apply {
                         javaScriptEnabled = true
                         domStorageEnabled = true
@@ -1080,15 +1083,67 @@ function updateLayout() {
                                             '#logo:not(.ls) { position: absolute !important; left: 50% !important; transform: translateX(-50%) !important; pointer-events: none !important; }' +
                                              // 3. Делаем кнопки .fb в настройках компактнее, чтобы Scan / Connect / Disconnect помещались в один ряд
                                             '#settingscontent .fb { min-width: 0 !important; padding: 8px 10px !important; margin-left: 6px !important; font-size: 15px !important; }' +
-                                             // 4. Отключаем зум по двойному тапу только на кнопках
-                                            '.gb, .fb, button { touch-action: manipulation !important; }';
+                                                                                          // 4. Отключаем зум по двойному тапу по всему экрану, оставляя масштабирование только двумя пальцами
+                                            'html, body, .gb, .fb, button { touch-action: manipulation !important; }' +
+                                            '.gb, .fb, button { -webkit-user-select: none !important; user-select: none !important; -webkit-touch-callout: none !important; }';
                                         document.head.appendChild(exactStyle);
                                     }
 
+
+                                    if (!window._yoVolHoldCustom) {
+                                        window._yoVolHoldCustom = true;
+                                        var vhDelay = null;
+                                        var vhTimer = null;
+                                        var vhStartX = 0;
+                                        var vhStartY = 0;
+
+                                        function clearVh() {
+                                            if (vhDelay) { clearTimeout(vhDelay); vhDelay = null; }
+                                            if (vhTimer) { clearInterval(vhTimer); vhTimer = null; }
+                                        }
+
+                                        document.addEventListener('touchstart', function(e) {
+                                            var btn = e.target.closest('.volbtn');
+                                            if (!btn || !e.touches || !e.touches[0]) return;
+                                            clearVh();
+                                            vhStartX = e.touches[0].clientX;
+                                            vhStartY = e.touches[0].clientY;
+                                            var cmd = btn.dataset.command;
+                                            if (!cmd) return;
+
+                                            vhDelay = setTimeout(function() {
+                                                if (typeof websocket !== 'undefined' && websocket && websocket.readyState === 1) {
+                                                    websocket.send(cmd + '=1');
+                                                }
+                                                vhTimer = setInterval(function() {
+                                                    if (typeof websocket !== 'undefined' && websocket && websocket.readyState === 1) {
+                                                        websocket.send(cmd + '=1');
+                                                    }
+                                                }, 120);
+                                            }, 350);
+                                        }, { passive: true });
+
+                                        document.addEventListener('touchmove', function(e) {
+                                            if (!vhDelay && !vhTimer) return;
+                                            if (e.touches && e.touches[0]) {
+                                                var dx = Math.abs(e.touches[0].clientX - vhStartX);
+                                                var dy = Math.abs(e.touches[0].clientY - vhStartY);
+                                                if (dx > 18 || dy > 18) clearVh();
+                                            }
+                                        }, { passive: true });
+
+                                        document.addEventListener('touchend', clearVh, { passive: true });
+                                        document.addEventListener('touchcancel', clearVh, { passive: true });
+                                    }
+
                                     updateLayout();
+
+
+
                                     setTimeout(updateLayout, 300);
                                     setInterval(updateLayout, 500);
                                 })();
+
 
 
                                 """.trimIndent(),
