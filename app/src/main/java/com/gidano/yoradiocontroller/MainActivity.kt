@@ -836,6 +836,8 @@ private fun YoRadioWebScreen(
                         displayZoomControls = false
                         setSupportZoom(true)
                         cacheMode = WebSettings.LOAD_DEFAULT
+
+
                         layoutAlgorithm = WebSettings.LayoutAlgorithm.NORMAL
                     }
                     webChromeClient = object : WebChromeClient() {
@@ -1072,12 +1074,14 @@ function updateLayout() {
                                             '  .gb:not(.active):not(#playbutton):hover svg { stroke: var(--accent-color) !important; }' +
                                             '  .gb:not(.active):not(#playbutton):hover svg.fill { fill: var(--accent-color) !important; }' +
                                             '}' +
-                                            // 2. Ставим логотип ёRadio (#logo) строго по центру, ноту оставляем слева, а лупу и шестерёнку — справа
+                                             // 2. Ставим логотип ёRadio (#logo) строго по центру, ноту оставляем слева, а лупу и шестерёнку — справа
                                             '#logow { position: relative !important; min-height: 86px !important; }' +
                                             '#logow > :first-child { margin-right: auto !important; }' +
                                             '#logo:not(.ls) { position: absolute !important; left: 50% !important; transform: translateX(-50%) !important; pointer-events: none !important; }' +
-                                            // 3. Делаем кнопки .fb в настройках компактнее, чтобы Scan / Connect / Disconnect помещались в один ряд
-                                            '#settingscontent .fb { min-width: 0 !important; padding: 8px 10px !important; margin-left: 6px !important; font-size: 15px !important; }';
+                                             // 3. Делаем кнопки .fb в настройках компактнее, чтобы Scan / Connect / Disconnect помещались в один ряд
+                                            '#settingscontent .fb { min-width: 0 !important; padding: 8px 10px !important; margin-left: 6px !important; font-size: 15px !important; }' +
+                                             // 4. Отключаем зум по двойному тапу только на кнопках
+                                            '.gb, .fb, button { touch-action: manipulation !important; }';
                                         document.head.appendChild(exactStyle);
                                     }
 
@@ -1085,6 +1089,7 @@ function updateLayout() {
                                     setTimeout(updateLayout, 300);
                                     setInterval(updateLayout, 500);
                                 })();
+
 
                                 """.trimIndent(),
                                 null
